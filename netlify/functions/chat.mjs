@@ -43,6 +43,29 @@ export default async (req, context) => {
   if (n >= PER_IP_DAY) return json({ error: "daily_ip", limit: PER_IP_DAY }, 429);
   await Promise.all([store.set(gk, String(g + 1)), store.set(ik, String(n + 1))]);
 
+  const images = Array.isArray(body.images) ? body.images.filter((u) => typeof u === "string" && /^data:image\/(png|jpe?g|webp|gif);base64,/.test(u)).slice(0, 3) : [];
+  const gkey = Netlify.env.get("GEMINI_KEY");
+  if (images.length && gkey) {
+    const sys = clean.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+    const contents = clean.filter((m) => m.role !== "system").map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content || " " }] }));
+    const last = contents[contents.length - 1];
+    if (last && last.role === "user") for (const u of images) { const m = /^data:([^;]+);base64,(.+)$/.exec(u); if (m) last.parts.push({ inlineData: { mimeType: m[1], data: m[2] } }); }
+    for (const model of ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite"]) {
+      try {
+        const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent", {
+          method: "POST",
+          headers: { "x-goog-api-key": gkey, "Content-Type": "application/json" },
+          body: JSON.stringify({ systemInstruction: { parts: [{ text: sys }] }, contents }),
+          signal: AbortSignal.timeout(22000),
+        });
+        if (!r.ok) continue;
+        const j = await r.json();
+        const text = (j.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+        if (text) return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store", "X-Model": model } });
+      } catch {}
+    }
+  }
+
   for (const model of [want, ...FALLBACK.filter((m) => m !== want)]) {
     try {
       const r = await fetch("https://gen.pollinations.ai/v1/chat/completions", {
